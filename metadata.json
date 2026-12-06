@@ -1,0 +1,6 @@
+{
+  "name": "Lentera Warta – Portal Berita & Blogger Terkini",
+  "description": "Portal berita dan blog editorial terkini dengan tata letak grid kartu bersih, mode gelap adaptif, struktur ramah SEO, dan studio integrasi fleksibel.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

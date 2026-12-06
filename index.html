@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>News_ARt – Portal Berita Terupdate &amp; Terkini</title>
+    <meta
+      name="description"
+      content="News_ARt - Portal berita terupdate dan terkini dengan tata letak modern, mode gelap adaptif, struktur SEO-friendly, dan integrasi Buletin Harian Blogger."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="News_ARt" />
+    <meta property="og:title" content="News_ARt – Portal Berita Terupdate &amp; Terkini" />
+    <meta
+      property="og:description"
+      content="News_ARt - Portal berita terupdate dan terkini dengan tata letak modern, mode gelap adaptif, struktur SEO-friendly, dan integrasi Buletin Harian Blogger."
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="News_ARt – Portal Berita Terupdate &amp; Terkini" />
+    <meta
+      name="twitter:description"
+      content="News_ARt - Portal berita terupdate dan terkini dengan tata letak modern, mode gelap adaptif, struktur SEO-friendly, dan integrasi Buletin Harian Blogger."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&family=Playfair+Display:ital,wght@0,600;0,700;0,900;1,400;1,600&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('newspulse_theme') || localStorage.getItem('lentera_theme');
+          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          if (saved === 'dark' || (!saved && prefersDark)) {
+            document.documentElement.classList.add('dark');
+            document.documentElement.setAttribute('data-theme', 'dark');
+          } else {
+            document.documentElement.classList.remove('dark');
+            document.documentElement.setAttribute('data-theme', 'light');
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <script id="schema-website" type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "NewsMediaOrganization",
+        "name": "News_ARt",
+        "description": "Portal berita terupdate dan terkini dengan tata letak News_ARt Blogger Template, mode gelap adaptif, dan struktur ramah SEO.",
+        "inLanguage": "id-ID"
+      }
+    </script>
+  </head>
+  <body class="bg-white text-[#0f172a] dark:bg-[#0b0f19] dark:text-[#f1f5f9] antialiased selection:bg-[#dc2626]/20 selection:text-[#dc2626] dark:selection:bg-[#ef4444]/25 dark:selection:text-[#f87171]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
