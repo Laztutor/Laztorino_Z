@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useState, FormEvent } from 'react';
+import { useEffect, useMemo, useState, FormEvent, useCallback } from 'react';
+import type { User } from 'firebase/auth';
 import {
+  AlertTriangle,
   ArrowLeft,
   Check,
   Code2,
@@ -11,10 +13,13 @@ import {
   Globe,
   LayoutGrid,
   Loader2,
+  LogOut,
   Pencil,
   RefreshCw,
   RotateCcw,
+  Send,
   Server,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Star,
@@ -35,6 +40,115 @@ import {
   generateBloggerXmlTemplate,
   generateStandaloneGadgetHtml,
 } from '../utils/bloggerXmlGenerator';
+import { GoogleSignInButton } from './GoogleSignInButton';
+import {
+  BloggerAuthError,
+  getAccessToken,
+  googleOAuthDirectSignIn,
+  googleSignIn,
+  initAuth,
+  logout,
+} from '../services/bloggerAuth';
+
+interface AdminBlogSummary {
+  id: string;
+  name: string;
+  url: string;
+  status: string;
+  totalPosts: number;
+}
+
+interface AdminBloggerPost {
+  id: string;
+  title: string;
+  url: string;
+  status: string;
+  published: string;
+  labels: string[];
+  authorName: string;
+  article: Article | null;
+}
+
+type PendingBloggerAction =
+  | {
+      type: 'publish-single';
+      article: Article;
+      blogId: string;
+      blogName: string;
+      blogUrl: string;
+      isDraft: boolean;
+    }
+  | {
+      type: 'publish-bulk';
+      articles: Article[];
+      blogId: string;
+      blogName: string;
+      blogUrl: string;
+      isDraft: boolean;
+    }
+  | {
+      type: 'publish-draft';
+      post: AdminBloggerPost;
+      blogId: string;
+      blogName: string;
+      blogUrl: string;
+    }
+  | {
+      type: 'delete-post';
+      post: AdminBloggerPost;
+      blogId: string;
+      blogName: string;
+      blogUrl: string;
+    };
+
+function escapeHtmlText(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function resolveSafeHttpImageUrl(rawUrl: string | undefined, remoteBase: string): string | null {
+  if (!rawUrl || !rawUrl.trim()) return null;
+  const trimmed = rawUrl.trim();
+  const candidate = trimmed.startsWith('/') && remoteBase ? `${remoteBase}${trimmed}` : trimmed;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function buildSafeBloggerPostHtml(article: Article, remoteBase: string): string {
+  const safeImage = resolveSafeHttpImageUrl(article.imageUrl, remoteBase);
+  const parts: string[] = [];
+
+  if (safeImage) {
+    parts.push(
+      `<figure style="margin:0 0 18px 0;"><img src="${escapeHtmlText(safeImage)}" alt="${escapeHtmlText(article.title)}" style="width:100%;border-radius:12px;display:block;" /></figure>`
+    );
+  }
+  if (article.excerpt.trim()) {
+    parts.push(`<p><strong>${escapeHtmlText(article.excerpt.trim())}</strong></p>`);
+  }
+  for (const para of article.content) {
+    if (para.trim()) {
+      parts.push(`<p>${escapeHtmlText(para.trim())}</p>`);
+    }
+  }
+  if (article.pullQuote && article.pullQuote.trim()) {
+    parts.push(
+      `<blockquote style="border-left:4px solid #dc2626;padding:12px 18px;margin:18px 0;background:#f7f8fa;font-style:italic;">&ldquo;${escapeHtmlText(article.pullQuote.trim())}&rdquo;</blockquote>`
+    );
+  }
+  return parts.join('\n');
+}
 
 interface BloggerStudioPageProps {
   articles: Article[];
@@ -160,6 +274,32 @@ export function BloggerStudioPage({
     message: string;
   } | null>(null);
 
+  // Google Admin Blogger API v3 state (token stored strictly in memory via bloggerAuth.ts)
+  const [adminProfile, setAdminProfile] = useState<{
+    displayName: string;
+    email: string;
+    photoURL?: string | null;
+  } | null>(null);
+  const [needsAuth, setNeedsAuth] = useState(true);
+  const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [adminBlogs, setAdminBlogs] = useState<AdminBlogSummary[]>([]);
+  const [selectedBlogId, setSelectedBlogId] = useState<string>(
+    siteConfig.connectedBlogId || '2880996949604830325'
+  );
+  const [adminPosts, setAdminPosts] = useState<AdminBloggerPost[]>([]);
+  const [bloggerApiLoading, setBloggerApiLoading] = useState(false);
+  const [bloggerApiMutating, setBloggerApiMutating] = useState(false);
+  const [bloggerApiError, setBloggerApiError] = useState<string | null>(null);
+  const [bloggerApiErrorCode, setBloggerApiErrorCode] = useState<string | null>(null);
+  const [bloggerApiSuccess, setBloggerApiSuccess] = useState<{
+    message: string;
+    postUrl?: string;
+  } | null>(null);
+  const [publishAsDraft, setPublishAsDraft] = useState(false);
+  const [pendingConfirmAction, setPendingConfirmAction] = useState<PendingBloggerAction | null>(
+    null
+  );
+
   const bloggerXml = useMemo(
     () => generateBloggerXmlTemplate(siteConfig, articles),
     [siteConfig, articles]
@@ -174,6 +314,451 @@ export function BloggerStudioPage({
     const raw = (siteConfig.remoteServerUrl || DEFAULT_REMOTE_SERVER_URL).trim();
     return raw.replace(/\/$/, '');
   }, [siteConfig.remoteServerUrl]);
+
+  const activeAdminBlog = useMemo(() => {
+    return (
+      adminBlogs.find((b) => b.id === selectedBlogId) ||
+      adminBlogs[0] || {
+        id: selectedBlogId || siteConfig.connectedBlogId || '2880996949604830325',
+        name: siteConfig.connectedBlogTitle || 'Gen Z - ENHYPEN',
+        url: siteConfig.connectedFeedUrl || DEFAULT_BLOGSPOT_URL,
+        status: 'LIVE',
+        totalPosts: adminPosts.length,
+      }
+    );
+  }, [
+    adminBlogs,
+    selectedBlogId,
+    siteConfig.connectedBlogId,
+    siteConfig.connectedBlogTitle,
+    siteConfig.connectedFeedUrl,
+    adminPosts.length,
+  ]);
+
+  const loadAdminPosts = useCallback(async (blogId: string, tokenOverride?: string) => {
+    const token = tokenOverride || getAccessToken();
+    if (!token || !blogId) return;
+
+    setBloggerApiLoading(true);
+    setBloggerApiError(null);
+    setBloggerApiErrorCode(null);
+
+    try {
+      const res = await fetch(`/api/blogger/blogs/${encodeURIComponent(blogId)}/posts`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        posts?: AdminBloggerPost[];
+        error?: string;
+        errorCode?: string;
+      };
+      if (!res.ok) {
+        if (res.status === 401 || data.errorCode === 'UNAUTHENTICATED') {
+          setNeedsAuth(true);
+        }
+        setBloggerApiErrorCode(data.errorCode || null);
+        throw new Error(data.error || 'Gagal membaca daftar postingan dari Blogger API.');
+      }
+      setAdminPosts(Array.isArray(data.posts) ? data.posts : []);
+    } catch (err) {
+      setBloggerApiError(
+        err instanceof Error ? err.message : 'Gagal mengambil daftar pos Blogger.'
+      );
+    } finally {
+      setBloggerApiLoading(false);
+    }
+  }, []);
+
+  const loadAdminBlogsAndPosts = useCallback(
+    async (tokenOverride?: string) => {
+      const token = tokenOverride || getAccessToken();
+      if (!token) {
+        setNeedsAuth(true);
+        return;
+      }
+
+      setBloggerApiLoading(true);
+      setBloggerApiError(null);
+      setBloggerApiErrorCode(null);
+
+      try {
+        const res = await fetch('/api/blogger/blogs', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          blogs?: AdminBlogSummary[];
+          error?: string;
+          errorCode?: string;
+        };
+        if (!res.ok) {
+          if (res.status === 401 || data.errorCode === 'UNAUTHENTICATED') {
+            setNeedsAuth(true);
+          }
+          setBloggerApiErrorCode(data.errorCode || null);
+          throw new Error(data.error || 'Gagal membaca daftar blog dari akun Google Anda.');
+        }
+
+        const blogs = Array.isArray(data.blogs) ? data.blogs : [];
+        setAdminBlogs(blogs);
+
+        if (blogs.length > 0) {
+          const targetHost = (() => {
+            try {
+              const raw = (siteConfig.connectedFeedUrl || DEFAULT_BLOGSPOT_URL).trim();
+              return new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`).hostname;
+            } catch {
+              return 'gen-z-end-hypen.blogspot.com';
+            }
+          })();
+
+          const matched =
+            blogs.find((b) => b.id === selectedBlogId) ||
+            blogs.find((b) => b.id === siteConfig.connectedBlogId) ||
+            blogs.find((b) => b.url.includes(targetHost)) ||
+            blogs[0];
+
+          if (matched) {
+            setSelectedBlogId(matched.id);
+            if (
+              matched.id !== siteConfig.connectedBlogId ||
+              matched.name !== siteConfig.connectedBlogTitle ||
+              (matched.url && matched.url !== siteConfig.connectedFeedUrl)
+            ) {
+              onUpdateConfig({
+                ...siteConfig,
+                connectedBlogId: matched.id,
+                connectedBlogTitle: matched.name,
+                connectedFeedUrl: matched.url || siteConfig.connectedFeedUrl,
+              });
+            }
+            await loadAdminPosts(matched.id, token);
+          }
+        }
+      } catch (err) {
+        setBloggerApiError(
+          err instanceof Error ? err.message : 'Gagal terhubung ke Blogger API.'
+        );
+      } finally {
+        setBloggerApiLoading(false);
+      }
+    },
+    [
+      loadAdminPosts,
+      onUpdateConfig,
+      selectedBlogId,
+      siteConfig,
+    ]
+  );
+
+  const toAdminProfile = (user: User) => ({
+    displayName: user.displayName || 'Admin Blogger',
+    email: user.email || 'Akun Google Terverifikasi',
+    photoURL: user.photoURL,
+  });
+
+  useEffect(() => {
+    const unsubscribe = initAuth(
+      (user, token) => {
+        setAdminProfile(toAdminProfile(user));
+        setNeedsAuth(false);
+        void loadAdminBlogsAndPosts(token);
+      },
+      (user) => {
+        setAdminProfile(user ? toAdminProfile(user) : null);
+        setNeedsAuth(true);
+      }
+    );
+    return unsubscribe;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleGoogleSignIn = async () => {
+    setIsLoggingIn(true);
+    setBloggerApiError(null);
+    setBloggerApiErrorCode(null);
+    setBloggerApiSuccess(null);
+    try {
+      const result = await googleSignIn();
+      if (result) {
+        setAdminProfile(toAdminProfile(result.user));
+        setNeedsAuth(false);
+        await loadAdminBlogsAndPosts(result.accessToken);
+      }
+    } catch (err) {
+      setNeedsAuth(true);
+      if (err instanceof BloggerAuthError) {
+        setBloggerApiErrorCode(err.code);
+        setBloggerApiError(err.message);
+      } else {
+        setBloggerApiError(
+          err instanceof Error
+            ? err.message
+            : 'Gagal masuk dengan Google. Pastikan popup tidak diblokir browser.'
+        );
+      }
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
+  const handleDirectOAuthSignIn = async () => {
+    setIsLoggingIn(true);
+    setBloggerApiError(null);
+    setBloggerApiErrorCode(null);
+    setBloggerApiSuccess(null);
+    try {
+      const result = await googleOAuthDirectSignIn();
+      setAdminProfile({
+        displayName: 'Admin Blogger (Google OAuth)',
+        email: 'Sesi Token Blogger API Aktif',
+        photoURL: null,
+      });
+      setNeedsAuth(false);
+      await loadAdminBlogsAndPosts(result.accessToken);
+    } catch (err) {
+      setNeedsAuth(true);
+      if (err instanceof BloggerAuthError) {
+        setBloggerApiErrorCode(err.code);
+        setBloggerApiError(err.message);
+      } else {
+        setBloggerApiError(
+          err instanceof Error
+            ? err.message
+            : 'Gagal masuk menggunakan Google OAuth langsung.'
+        );
+      }
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
+  const handleGoogleLogout = async () => {
+    await logout();
+    setAdminProfile(null);
+    setNeedsAuth(true);
+    setAdminBlogs([]);
+    setAdminPosts([]);
+    setBloggerApiError(null);
+    setBloggerApiErrorCode(null);
+    setBloggerApiSuccess(null);
+  };
+
+  const handleImportApiPostsToPortal = () => {
+    const validArticles = adminPosts
+      .filter((p) => p.article && p.status.toUpperCase() === 'LIVE')
+      .map((p) => p.article as Article);
+
+    if (validArticles.length === 0) {
+      setBloggerApiError(
+        'Belum ada postingan berstatus LIVE dengan judul valid untuk ditarik ke portal.'
+      );
+      return;
+    }
+    onMergeFeedArticles(validArticles, activeAdminBlog.url);
+    setBloggerApiSuccess({
+      message: `${validArticles.length} postingan LIVE dari "${activeAdminBlog.name}" berhasil disinkronkan ke portal News_ARt.`,
+    });
+  };
+
+  const openSinglePublishConfirmation = (articleToSend: Article) => {
+    const token = getAccessToken();
+    if (!adminProfile || needsAuth || !token) {
+      setBloggerApiError(
+        'Silakan masuk terlebih dahulu dengan akun Google Admin Blogger sebelum menerbitkan artikel langsung ke Blogspot.'
+      );
+      return;
+    }
+    setBloggerApiError(null);
+    setPendingConfirmAction({
+      type: 'publish-single',
+      article: articleToSend,
+      blogId: activeAdminBlog.id,
+      blogName: activeAdminBlog.name,
+      blogUrl: activeAdminBlog.url,
+      isDraft: publishAsDraft,
+    });
+  };
+
+  const openBulkPublishConfirmation = () => {
+    const token = getAccessToken();
+    if (!adminProfile || needsAuth || !token) {
+      setBloggerApiError(
+        'Silakan masuk dengan akun Google Admin Blogger sebelum menerbitkan artikel portal ke Blogspot.'
+      );
+      return;
+    }
+    const candidates = articles.slice(0, 5);
+    if (candidates.length === 0) {
+      setBloggerApiError('Belum ada artikel portal yang siap dikirim.');
+      return;
+    }
+    setBloggerApiError(null);
+    setPendingConfirmAction({
+      type: 'publish-bulk',
+      articles: candidates,
+      blogId: activeAdminBlog.id,
+      blogName: activeAdminBlog.name,
+      blogUrl: activeAdminBlog.url,
+      isDraft: publishAsDraft,
+    });
+  };
+
+  const executeConfirmedBloggerAction = async () => {
+    if (!pendingConfirmAction) return;
+    const token = getAccessToken();
+    if (!token) {
+      setNeedsAuth(true);
+      setPendingConfirmAction(null);
+      setBloggerApiError('Sesi Google telah berakhir. Silakan masuk kembali dengan Google.');
+      return;
+    }
+
+    const action = pendingConfirmAction;
+    setBloggerApiMutating(true);
+    setBloggerApiError(null);
+    setBloggerApiErrorCode(null);
+    setBloggerApiSuccess(null);
+
+    try {
+      if (action.type === 'publish-single') {
+        const contentHtml = buildSafeBloggerPostHtml(action.article, effectiveRemoteBase);
+        const labels = Array.from(
+          new Set([action.article.category, ...action.article.keywords].filter(Boolean))
+        ).slice(0, 8);
+
+        const res = await fetch(
+          `/api/blogger/blogs/${encodeURIComponent(action.blogId)}/posts`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              title: action.article.title,
+              contentHtml,
+              labels,
+              isDraft: action.isDraft,
+            }),
+          }
+        );
+        const data = (await res.json().catch(() => ({}))) as {
+          post?: { id?: string; title?: string; url?: string; status?: string };
+          error?: string;
+          errorCode?: string;
+        };
+        if (!res.ok) {
+          if (res.status === 401 || data.errorCode === 'UNAUTHENTICATED') setNeedsAuth(true);
+          setBloggerApiErrorCode(data.errorCode || null);
+          throw new Error(data.error || 'Gagal menerbitkan artikel ke Blogspot.');
+        }
+        setBloggerApiSuccess({
+          message: action.isDraft
+            ? `Artikel "${action.article.title}" berhasil disimpan sebagai Draf di ${action.blogName}.`
+            : `Artikel "${action.article.title}" berhasil diterbitkan ke ${action.blogName}!`,
+          postUrl: data.post?.url,
+        });
+        await loadAdminPosts(action.blogId, token);
+      } else if (action.type === 'publish-bulk') {
+        let successCount = 0;
+        let lastUrl: string | undefined;
+        for (const art of action.articles) {
+          const contentHtml = buildSafeBloggerPostHtml(art, effectiveRemoteBase);
+          const labels = Array.from(new Set([art.category, ...art.keywords].filter(Boolean))).slice(
+            0,
+            8
+          );
+          const res = await fetch(
+            `/api/blogger/blogs/${encodeURIComponent(action.blogId)}/posts`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                title: art.title,
+                contentHtml,
+                labels,
+                isDraft: action.isDraft,
+              }),
+            }
+          );
+          const data = (await res.json().catch(() => ({}))) as {
+            post?: { url?: string };
+            error?: string;
+            errorCode?: string;
+          };
+          if (!res.ok) {
+            if (res.status === 401 || data.errorCode === 'UNAUTHENTICATED') setNeedsAuth(true);
+            setBloggerApiErrorCode(data.errorCode || null);
+            throw new Error(data.error || `Gagal mengirim "${art.title}" ke Blogspot.`);
+          }
+          successCount += 1;
+          if (data.post?.url) lastUrl = data.post.url;
+        }
+        setBloggerApiSuccess({
+          message: action.isDraft
+            ? `${successCount} artikel terbaru portal berhasil disimpan sebagai Draf di ${action.blogName}.`
+            : `${successCount} artikel terbaru portal berhasil diterbitkan langsung ke ${action.blogName}!`,
+          postUrl: lastUrl,
+        });
+        await loadAdminPosts(action.blogId, token);
+      } else if (action.type === 'publish-draft') {
+        const res = await fetch(
+          `/api/blogger/blogs/${encodeURIComponent(action.blogId)}/posts/${encodeURIComponent(action.post.id)}/publish`,
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+        const data = (await res.json().catch(() => ({}))) as {
+          post?: { url?: string };
+          error?: string;
+          errorCode?: string;
+        };
+        if (!res.ok) {
+          if (res.status === 401 || data.errorCode === 'UNAUTHENTICATED') setNeedsAuth(true);
+          setBloggerApiErrorCode(data.errorCode || null);
+          throw new Error(data.error || 'Gagal menerbitkan draf postingan.');
+        }
+        setBloggerApiSuccess({
+          message: `Draf "${action.post.title || 'Tanpa Judul'}" sekarang berstatus LIVE di ${action.blogName}.`,
+          postUrl: data.post?.url || action.post.url,
+        });
+        await loadAdminPosts(action.blogId, token);
+      } else if (action.type === 'delete-post') {
+        const res = await fetch(
+          `/api/blogger/blogs/${encodeURIComponent(action.blogId)}/posts/${encodeURIComponent(action.post.id)}`,
+          {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+        const data = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          errorCode?: string;
+        };
+        if (!res.ok) {
+          if (res.status === 401 || data.errorCode === 'UNAUTHENTICATED') setNeedsAuth(true);
+          setBloggerApiErrorCode(data.errorCode || null);
+          throw new Error(data.error || 'Gagal menghapus postingan dari Blogger.');
+        }
+        setBloggerApiSuccess({
+          message: `Postingan "${action.post.title || `ID ${action.post.id}`}" berhasil dihapus dari ${action.blogName}.`,
+        });
+        await loadAdminPosts(action.blogId, token);
+      }
+      setPendingConfirmAction(null);
+    } catch (err) {
+      setBloggerApiError(
+        err instanceof Error ? err.message : 'Operasi ke Blogger API gagal dijalankan.'
+      );
+      setPendingConfirmAction(null);
+    } finally {
+      setBloggerApiMutating(false);
+    }
+  };
 
   const checkRemoteStatus = async (urlToCheck: string) => {
     setIsCheckingRemote(true);
@@ -216,22 +801,7 @@ export function BloggerStudioPage({
   };
 
   const handleCopyBloggerHtml = async (article: Article) => {
-    const absImage =
-      article.imageUrl && article.imageUrl.startsWith('/')
-        ? `${effectiveRemoteBase}${article.imageUrl}`
-        : article.imageUrl;
-    const htmlParts = [
-      absImage
-        ? `<figure style="margin:0 0 18px 0;"><img src="${absImage}" alt="${article.title.replace(/"/g, '&quot;')}" style="width:100%;border-radius:12px;" /></figure>`
-        : '',
-      `<p><strong>${article.excerpt}</strong></p>`,
-      ...article.content.map((p) => `<p>${p}</p>`),
-      article.pullQuote
-        ? `<blockquote style="border-left:4px solid #dc2626;padding:12px 18px;margin:18px 0;background:#f7f8fa;font-style:italic;">"${article.pullQuote}"</blockquote>`
-        : '',
-    ]
-      .filter(Boolean)
-      .join('\n');
+    const htmlParts = buildSafeBloggerPostHtml(article, effectiveRemoteBase);
 
     try {
       await navigator.clipboard.writeText(htmlParts);
@@ -828,9 +1398,430 @@ export function BloggerStudioPage({
           {/* TAB 1: BLOGSPOT CONNECTION & AUTO SYNC */}
           {activeTab === 'blogspot' && (
             <div className="space-y-8">
+              {/* Google Admin Blogger API v3 Sync Card */}
+              <div className="rounded-[14px] border-2 border-[var(--np-primary)]/40 bg-[var(--np-bg-soft)] p-5">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <ShieldCheck className="h-4 w-4 text-[var(--np-primary)]" />
+                      <h2 className="font-serif text-xl font-bold text-[var(--np-text)]">
+                        Akun Admin Gmail Blogger (Blogger API v3)
+                      </h2>
+                    </div>
+                    <p className="mt-1 text-xs leading-relaxed text-[var(--np-text-muted)]">
+                      Hubungkan Studio Blogger langsung dengan akun Gmail Admin Blogspot Anda (misal{' '}
+                      <code className="font-mono font-semibold text-[var(--np-text)]">
+                        laztorino@gmail.com
+                      </code>
+                      ) agar dapat menarik draf &amp; pos, menghapus pos bermasalah, dan menerbitkan
+                      artikel baru langsung ke Blogspot.
+                    </p>
+                  </div>
+
+                  {!needsAuth && adminProfile ? (
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <div className="flex items-center gap-2 rounded-full border border-[var(--np-border)] bg-[var(--np-surface)] px-3 py-1.5 text-xs">
+                        {adminProfile.photoURL && (
+                          <img
+                            src={adminProfile.photoURL}
+                            alt={adminProfile.displayName}
+                            className="h-5 w-5 rounded-full object-cover"
+                          />
+                        )}
+                        <div className="leading-tight">
+                          <p className="font-bold text-[var(--np-text)]">
+                            {adminProfile.displayName}
+                          </p>
+                          <p className="text-[10px] text-[var(--np-text-muted)]">
+                            {adminProfile.email}
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleGoogleLogout}
+                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[var(--np-border)] bg-[var(--np-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--np-text-muted)] hover:border-red-400 hover:text-red-600"
+                      >
+                        <LogOut className="h-3.5 w-3.5" />
+                        <span>Keluar</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <GoogleSignInButton
+                        onClick={handleGoogleSignIn}
+                        disabled={isLoggingIn}
+                        label={isLoggingIn ? 'Menghubungkan Google...' : 'Masuk dengan Google Admin'}
+                      />
+                      <button
+                        type="button"
+                        disabled={isLoggingIn}
+                        onClick={() => void handleDirectOAuthSignIn()}
+                        className="min-h-[40px] rounded border border-[var(--np-border)] bg-[var(--np-surface)] px-3 py-2 text-xs font-semibold text-[var(--np-text)] transition-colors hover:border-[var(--np-primary)] hover:text-[var(--np-primary)] disabled:opacity-60"
+                      >
+                        Alternatif: OAuth Langsung
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {bloggerApiError && (
+                  <div
+                    role="alert"
+                    className="mt-4 rounded-lg border border-red-200 bg-red-50 p-4 text-xs text-red-900 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+                  >
+                    <p className="font-semibold">{bloggerApiError}</p>
+
+                    {(bloggerApiErrorCode?.startsWith('auth/') ||
+                      bloggerApiErrorCode?.startsWith('gis/')) && (
+                      <div className="mt-3 space-y-2.5 rounded-lg border border-red-200/80 bg-white/80 p-3 text-[11px] leading-relaxed text-[var(--np-text)] dark:border-red-900/40 dark:bg-[#0b0f19]/60">
+                        <p className="font-bold text-[var(--np-primary)]">
+                          Panduan Cepat Mengatasi {bloggerApiErrorCode}:
+                        </p>
+                        <ol className="list-decimal space-y-1.5 pl-4">
+                          <li>
+                            <strong>Buka di Tab Browser Penuh &amp; Nonaktifkan Incognito:</strong>{' '}
+                            Preview di dalam iframe AI Studio sering menutup atau memblokir popup{' '}
+                            <code className="font-mono">firebaseapp.com</code> jika cookie pihak ketiga
+                            dibatasi.{' '}
+                            <a
+                              href={window.location.href}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-0.5 font-bold text-[var(--np-primary)] underline"
+                            >
+                              <span>Buka App di Tab Baru</span>
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
+                          </li>
+                          <li>
+                            <strong>Cek Firebase Auth (Provider Google &amp; Domain):</strong>{' '}
+                            Pastikan metode masuk <strong>Google</strong> aktif dan domain saat ini (
+                            <code className="font-mono">{window.location.hostname}</code>){' '}
+                            <button
+                              type="button"
+                              onClick={() => handleCopyText('auth-host', window.location.hostname)}
+                              className="font-bold text-[var(--np-primary)] underline"
+                            >
+                              {copiedKey === 'auth-host' ? 'Disalin!' : 'Salin Domain'}
+                            </button>{' '}
+                            terdaftar di{' '}
+                            <a
+                              href="https://console.firebase.google.com/project/gen-lang-client-0569236310/authentication/settings"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-bold underline"
+                            >
+                              Authorized Domains
+                            </a>{' '}
+                            &amp;{' '}
+                            <a
+                              href="https://console.firebase.google.com/project/gen-lang-client-0569236310/authentication/providers"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-bold underline"
+                            >
+                              Sign-in Providers
+                            </a>
+                            .
+                          </li>
+                          <li>
+                            <strong>Pastikan Izin Gmail &amp; Origin OAuth:</strong> Tambahkan{' '}
+                            <code className="font-mono">laztorino@gmail.com</code> di{' '}
+                            <a
+                              href="https://console.cloud.google.com/auth/audience?project=gen-lang-client-0569236310"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-bold underline"
+                            >
+                              Test Users OAuth
+                            </a>{' '}
+                            dan aktifkan{' '}
+                            <a
+                              href="https://console.cloud.google.com/apis/library/blogger.googleapis.com?project=gen-lang-client-0569236310"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-bold underline"
+                            >
+                              Blogger API v3
+                            </a>
+                            . Jika memakai tombol <strong>Alternatif: OAuth Langsung</strong>,
+                            tambahkan origin{' '}
+                            <code className="font-mono">{window.location.origin}</code>{' '}
+                            <button
+                              type="button"
+                              onClick={() => handleCopyText('auth-origin', window.location.origin)}
+                              className="font-bold text-[var(--np-primary)] underline"
+                            >
+                              {copiedKey === 'auth-origin' ? 'Disalin!' : 'Salin Origin'}
+                            </button>{' '}
+                            di{' '}
+                            <a
+                              href="https://console.cloud.google.com/apis/credentials/oauthclient/659424119535-1r10edig43mt7hrffsd7urson5qo6unh.apps.googleusercontent.com?project=gen-lang-client-0569236310"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-bold underline"
+                            >
+                              Authorized JavaScript Origins
+                            </a>
+                            .
+                          </li>
+                        </ol>
+                      </div>
+                    )}
+
+                    {(bloggerApiErrorCode === 'BLOGGER_API_DISABLED' ||
+                      bloggerApiErrorCode === 'INSUFFICIENT_SCOPE') && (
+                      <div className="mt-2 flex flex-wrap gap-3 text-[11px]">
+                        <a
+                          href="https://console.cloud.google.com/apis/library/blogger.googleapis.com?project=gen-lang-client-0569236310"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 font-bold underline"
+                        >
+                          <span>1. Aktifkan Blogger API v3 di Cloud Console</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                        <a
+                          href="https://console.cloud.google.com/auth/audience?project=gen-lang-client-0569236310"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 font-bold underline"
+                        >
+                          <span>2. Cek Test User Gmail di Layar Persetujuan OAuth</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {bloggerApiSuccess && (
+                  <div
+                    role="status"
+                    className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3.5 text-xs font-medium text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+                  >
+                    <span>{bloggerApiSuccess.message}</span>
+                    {bloggerApiSuccess.postUrl && (
+                      <a
+                        href={bloggerApiSuccess.postUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 font-bold underline"
+                      >
+                        <span>Lihat Pos di Blogspot</span>
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    )}
+                  </div>
+                )}
+
+                {!needsAuth && adminProfile && (
+                  <div className="mt-5 space-y-4">
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-12">
+                      <div className="md:col-span-5">
+                        <label
+                          htmlFor="admin-blog-select"
+                          className="mb-1 block text-xs font-bold text-[var(--np-text)]"
+                        >
+                          Pilih Blog Admin Tersinkron
+                        </label>
+                        <select
+                          id="admin-blog-select"
+                          value={selectedBlogId}
+                          onChange={(e) => {
+                            const nextId = e.target.value;
+                            setSelectedBlogId(nextId);
+                            const found = adminBlogs.find((b) => b.id === nextId);
+                            if (found) {
+                              onUpdateConfig({
+                                ...siteConfig,
+                                connectedBlogId: found.id,
+                                connectedBlogTitle: found.name,
+                                connectedFeedUrl: found.url || siteConfig.connectedFeedUrl,
+                              });
+                            }
+                            void loadAdminPosts(nextId);
+                          }}
+                          className="min-h-[42px] w-full rounded-lg border border-[var(--np-border)] bg-[var(--np-surface)] px-3 text-xs font-semibold text-[var(--np-text)] focus:border-[var(--np-primary)] focus:outline-none"
+                        >
+                          {adminBlogs.length > 0 ? (
+                            adminBlogs.map((b) => (
+                              <option key={b.id} value={b.id}>
+                                {b.name} ({b.totalPosts} pos) — ID {b.id}
+                              </option>
+                            ))
+                          ) : (
+                            <option value={selectedBlogId}>
+                              {activeAdminBlog.name} (ID {activeAdminBlog.id})
+                            </option>
+                          )}
+                        </select>
+                      </div>
+
+                      <div className="flex flex-wrap items-end gap-2 md:col-span-7">
+                        <button
+                          type="button"
+                          disabled={bloggerApiLoading}
+                          onClick={() => void loadAdminBlogsAndPosts()}
+                          className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-[var(--np-border)] bg-[var(--np-surface)] px-3.5 py-2 text-xs font-semibold text-[var(--np-text)] hover:border-[var(--np-primary)] disabled:opacity-60"
+                        >
+                          {bloggerApiLoading ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <RefreshCw className="h-3.5 w-3.5" />
+                          )}
+                          <span>Muat Ulang Pos API</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={adminPosts.length === 0}
+                          onClick={handleImportApiPostsToPortal}
+                          className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-[var(--np-border)] bg-[var(--np-surface)] px-3.5 py-2 text-xs font-semibold text-[var(--np-text)] hover:border-emerald-500 hover:text-emerald-600 disabled:opacity-50"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          <span>Tarik Pos ke Portal</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={bloggerApiMutating || articles.length === 0}
+                          onClick={openBulkPublishConfirmation}
+                          className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-[var(--np-primary)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--np-primary-dark)] disabled:opacity-60"
+                        >
+                          <Send className="h-3.5 w-3.5" />
+                          <span>Terbitkan 5 Berita ke Blogspot</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--np-text-muted)]">
+                      <span>
+                        Target Blog:{' '}
+                        <strong className="text-[var(--np-text)]">{activeAdminBlog.name}</strong> (
+                        <span className="font-mono">{activeAdminBlog.url}</span>)
+                      </span>
+                      <label className="inline-flex cursor-pointer items-center gap-2 font-semibold text-[var(--np-text)]">
+                        <input
+                          type="checkbox"
+                          checked={publishAsDraft}
+                          onChange={(e) => setPublishAsDraft(e.target.checked)}
+                          className="h-3.5 w-3.5 accent-[#dc2626]"
+                        />
+                        <span>Simpan terbitan baru sebagai Draf dulu</span>
+                      </label>
+                    </div>
+
+                    {/* Live & Draft Posts inside Blogger */}
+                    <div className="rounded-[12px] border border-[var(--np-border)] bg-[var(--np-surface)]">
+                      <div className="flex items-center justify-between border-b border-[var(--np-border)] px-4 py-2.5 text-xs font-bold text-[var(--np-text)]">
+                        <span>
+                          Daftar Postingan Asli di Blogspot ({adminPosts.length})
+                        </span>
+                        <span className="text-[11px] font-normal text-[var(--np-text-muted)]">
+                          Dapat menerbitkan draf atau menghapus pos kosong langsung dari sini
+                        </span>
+                      </div>
+                      {bloggerApiLoading ? (
+                        <div className="flex items-center justify-center gap-2 py-6 text-xs text-[var(--np-text-muted)]">
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          <span>Memuat postingan Blogspot...</span>
+                        </div>
+                      ) : adminPosts.length === 0 ? (
+                        <p className="px-4 py-5 text-xs text-[var(--np-text-muted)]">
+                          Belum ada postingan terbaca di blog ini atau klik Muat Ulang Pos API.
+                        </p>
+                      ) : (
+                        <div className="max-h-72 divide-y divide-[var(--np-border)] overflow-y-auto">
+                          {adminPosts.map((post) => {
+                            const isDraftPost = post.status.toUpperCase() !== 'LIVE';
+                            return (
+                              <div
+                                key={post.id}
+                                className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span
+                                      className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
+                                        isDraftPost
+                                          ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                                          : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                      }`}
+                                    >
+                                      {isDraftPost ? 'DRAF' : 'LIVE'}
+                                    </span>
+                                    <span className="truncate font-semibold text-[var(--np-text)]">
+                                      {post.title || '(Pos Tanpa Judul — Bisa Dihapus)'}
+                                    </span>
+                                  </div>
+                                  <p className="mt-0.5 text-[11px] text-[var(--np-text-muted)]">
+                                    ID: {post.id} · {formatIndonesianDate(post.published)}
+                                    {post.labels.length > 0 ? ` · ${post.labels.join(', ')}` : ''}
+                                  </p>
+                                </div>
+
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  {post.url && (
+                                    <a
+                                      href={post.url}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 rounded border border-[var(--np-border)] px-2.5 py-1 text-[11px] font-semibold text-[var(--np-text)] hover:border-[var(--np-primary)]"
+                                    >
+                                      <span>Buka</span>
+                                      <ExternalLink className="h-3 w-3" />
+                                    </a>
+                                  )}
+                                  {isDraftPost && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setPendingConfirmAction({
+                                          type: 'publish-draft',
+                                          post,
+                                          blogId: activeAdminBlog.id,
+                                          blogName: activeAdminBlog.name,
+                                          blogUrl: activeAdminBlog.url,
+                                        })
+                                      }
+                                      className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
+                                    >
+                                      <Send className="h-3 w-3" />
+                                      <span>Terbitkan</span>
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setPendingConfirmAction({
+                                        type: 'delete-post',
+                                        post,
+                                        blogId: activeAdminBlog.id,
+                                        blogName: activeAdminBlog.name,
+                                        blogUrl: activeAdminBlog.url,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 rounded border border-red-200 px-2.5 py-1 text-[11px] font-semibold text-red-600 hover:bg-red-50 dark:border-red-900/60 dark:hover:bg-red-950/40"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                    <span>Hapus</span>
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <div>
                 <h2 className="font-serif text-xl font-bold text-[var(--np-text)]">
-                  Hubungkan Alamat Blogspot &amp; Sinkronisasi Otomatis
+                  Hubungkan Alamat Blogspot &amp; Sinkronisasi Feed Publik
                 </h2>
                 <p className="mt-1 text-xs leading-relaxed text-[var(--np-text-muted)]">
                   Masukkan alamat Blogspot Anda (contoh:{' '}
@@ -1642,6 +2633,48 @@ export function BloggerStudioPage({
                   >
                     {editingArticleId ? 'Simpan Perubahan Berita' : 'Terbitkan ke News_ARt'}
                   </button>
+                  <button
+                    type="button"
+                    disabled={!title.trim() || !bodyText.trim() || bloggerApiMutating}
+                    onClick={() => {
+                      const paragraphs = bodyText
+                        .split(/\n+/)
+                        .map((p) => p.trim())
+                        .filter(Boolean);
+                      const cleanTitle = title.trim();
+                      const cleanExcerpt =
+                        excerpt.trim() ||
+                        (paragraphs[0] && paragraphs[0].length > 150
+                          ? `${paragraphs[0].slice(0, 147)}...`
+                          : paragraphs[0] || cleanTitle);
+                      const draftArticle: Article = {
+                        id: editingArticleId || `custom-${Date.now()}`,
+                        slug: slugifyTitle(cleanTitle),
+                        title: cleanTitle,
+                        excerpt: cleanExcerpt,
+                        content: paragraphs.length > 0 ? paragraphs : [cleanExcerpt],
+                        pullQuote: pullQuote.trim() || undefined,
+                        category: category.trim() || 'Nasional',
+                        author: author.trim() || 'Redaksi',
+                        publishedAt: new Date().toISOString(),
+                        readTimeMinutes: estimateReadTime(paragraphs),
+                        imageUrl: imageUrl.trim() || undefined,
+                        isFeatured: isFeaturedInput,
+                        sourceName: siteConfig.siteName,
+                        seoTitle: seoTitle.trim() || `${cleanTitle} | ${siteConfig.siteName}`,
+                        seoDescription: seoDescription.trim() || cleanExcerpt,
+                        keywords: keywordsText
+                          .split(',')
+                          .map((k) => k.trim())
+                          .filter(Boolean),
+                      };
+                      openSinglePublishConfirmation(draftArticle);
+                    }}
+                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-[var(--np-primary)] bg-[var(--np-surface)] px-4 py-2 text-xs font-semibold text-[var(--np-primary)] transition-colors hover:bg-[var(--np-primary)] hover:text-white disabled:opacity-50"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    <span>Terbitkan ke Blogspot (API)</span>
+                  </button>
                   {editingArticleId && (
                     <button
                       type="button"
@@ -1658,6 +2691,44 @@ export function BloggerStudioPage({
                     </span>
                   )}
                 </div>
+
+                {bloggerApiError && (
+                  <div
+                    role="alert"
+                    className="mt-2 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
+                  >
+                    <p>{bloggerApiError}</p>
+                    {needsAuth && (
+                      <button
+                        type="button"
+                        onClick={() => onChangeTab('blogspot')}
+                        className="mt-1.5 font-bold underline"
+                      >
+                        Masuk Akun Admin Blogger di Tab Alamat Blogspot &amp; Sinkron →
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {bloggerApiSuccess && (
+                  <div
+                    role="status"
+                    className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+                  >
+                    <span>{bloggerApiSuccess.message}</span>
+                    {bloggerApiSuccess.postUrl && (
+                      <a
+                        href={bloggerApiSuccess.postUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 font-bold underline"
+                      >
+                        <span>Buka di Blogspot</span>
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    )}
+                  </div>
+                )}
               </form>
 
               {/* Article List for Editing / Managing */}
@@ -1704,6 +2775,15 @@ export function BloggerStudioPage({
                         </div>
 
                         <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => openSinglePublishConfirmation(item)}
+                            title="Terbitkan Langsung ke Blogspot via API"
+                            aria-label={`Kirim ${item.title} ke Blogspot`}
+                            className="rounded p-1.5 text-[var(--np-text-muted)] transition-colors hover:bg-[var(--np-bg-soft)] hover:text-[var(--np-primary)]"
+                          >
+                            <Send className="h-3.5 w-3.5" />
+                          </button>
                           <button
                             type="button"
                             onClick={() => handleCopyBloggerHtml(item)}
@@ -2024,6 +3104,159 @@ export function BloggerStudioPage({
           )}
         </div>
       </div>
+
+      {/* Accessible In-App Confirmation Modal for Mutating/Destructive Blogger API Actions */}
+      {pendingConfirmAction && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="blogger-confirm-title"
+        >
+          <div className="w-full max-w-md rounded-[16px] border border-[var(--np-border)] bg-[var(--np-surface)] p-6 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <div
+                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${
+                  pendingConfirmAction.type === 'delete-post'
+                    ? 'bg-red-100 text-red-600 dark:bg-red-950/60 dark:text-red-400'
+                    : 'bg-[#dc2626]/10 text-[#dc2626]'
+                }`}
+              >
+                {pendingConfirmAction.type === 'delete-post' ? (
+                  <AlertTriangle className="h-5 w-5" />
+                ) : (
+                  <Send className="h-5 w-5" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <h3
+                  id="blogger-confirm-title"
+                  className="font-serif text-lg font-bold text-[var(--np-text)]"
+                >
+                  {pendingConfirmAction.type === 'delete-post'
+                    ? 'Konfirmasi Hapus Postingan Blogger'
+                    : pendingConfirmAction.type === 'publish-draft'
+                      ? 'Konfirmasi Terbitkan Draf ke Blogspot'
+                      : pendingConfirmAction.type === 'publish-bulk'
+                        ? 'Konfirmasi Terbitkan Berita Portal ke Blogspot'
+                        : 'Konfirmasi Kirim Artikel ke Blogspot'}
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-[var(--np-text-muted)]">
+                  Target Blog:{' '}
+                  <strong className="text-[var(--np-text)]">
+                    {pendingConfirmAction.blogName}
+                  </strong>{' '}
+                  (<span className="font-mono">{pendingConfirmAction.blogUrl}</span>)
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-4 rounded-xl border border-[var(--np-border)] bg-[var(--np-bg-soft)] p-3.5 text-xs leading-relaxed text-[var(--np-text)]">
+              {pendingConfirmAction.type === 'publish-single' && (
+                <>
+                  <p>
+                    Artikel berikut akan dikirim ke akun Blogspot Anda sebagai{' '}
+                    <strong>{pendingConfirmAction.isDraft ? 'Draf' : 'Postingan LIVE'}</strong>:
+                  </p>
+                  <p className="mt-1.5 font-bold">&ldquo;{pendingConfirmAction.article.title}&rdquo;</p>
+                </>
+              )}
+              {pendingConfirmAction.type === 'publish-bulk' && (
+                <>
+                  <p>
+                    Sebanyak <strong>{pendingConfirmAction.articles.length} artikel terbaru</strong>{' '}
+                    akan dikirim ke Blogspot Anda sebagai{' '}
+                    <strong>{pendingConfirmAction.isDraft ? 'Draf' : 'Postingan LIVE'}</strong>:
+                  </p>
+                  <ul className="mt-2 list-disc space-y-1 pl-4 text-[11px] text-[var(--np-text-muted)]">
+                    {pendingConfirmAction.articles.map((art) => (
+                      <li key={art.id} className="truncate font-semibold text-[var(--np-text)]">
+                        {art.title}
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+              {pendingConfirmAction.type === 'publish-draft' && (
+                <p>
+                  Draf{' '}
+                  <strong>
+                    &ldquo;{pendingConfirmAction.post.title || `ID ${pendingConfirmAction.post.id}`}&rdquo;
+                  </strong>{' '}
+                  akan dipublikasikan secara langsung agar tampil publik di Blogspot Anda.
+                </p>
+              )}
+              {pendingConfirmAction.type === 'delete-post' && (
+                <p className="text-red-700 dark:text-red-300">
+                  Postingan{' '}
+                  <strong>
+                    &ldquo;{pendingConfirmAction.post.title || `ID ${pendingConfirmAction.post.id}`}&rdquo;
+                  </strong>{' '}
+                  akan dihapus secara permanen dari Blogspot Anda. Tindakan ini tidak dapat
+                  dibatalkan.
+                </p>
+              )}
+            </div>
+
+            {(pendingConfirmAction.type === 'publish-single' ||
+              pendingConfirmAction.type === 'publish-bulk') && (
+              <label className="mt-3 flex cursor-pointer items-center gap-2 text-xs font-semibold text-[var(--np-text)]">
+                <input
+                  type="checkbox"
+                  checked={pendingConfirmAction.isDraft}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setPublishAsDraft(checked);
+                    setPendingConfirmAction((prev) =>
+                      prev && (prev.type === 'publish-single' || prev.type === 'publish-bulk')
+                        ? { ...prev, isDraft: checked }
+                        : prev
+                    );
+                  }}
+                  className="h-4 w-4 accent-[#dc2626]"
+                />
+                <span>Simpan sebagai Draf terlebih dahulu (belum tayang publik)</span>
+              </label>
+            )}
+
+            <div className="mt-5 flex flex-wrap justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={bloggerApiMutating}
+                onClick={() => setPendingConfirmAction(null)}
+                className="min-h-[40px] rounded-lg border border-[var(--np-border)] bg-[var(--np-bg-soft)] px-4 py-2 text-xs font-semibold text-[var(--np-text)] hover:border-[var(--np-text-muted)] disabled:opacity-60"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={bloggerApiMutating}
+                onClick={() => void executeConfirmedBloggerAction()}
+                className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold text-white disabled:opacity-60 ${
+                  pendingConfirmAction.type === 'delete-post'
+                    ? 'bg-red-600 hover:bg-red-700'
+                    : 'bg-[var(--np-primary)] hover:bg-[var(--np-primary-dark)]'
+                }`}
+              >
+                {bloggerApiMutating ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : pendingConfirmAction.type === 'delete-post' ? (
+                  <Trash2 className="h-3.5 w-3.5" />
+                ) : (
+                  <Check className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {bloggerApiMutating
+                    ? 'Memproses ke Blogspot...'
+                    : pendingConfirmAction.type === 'delete-post'
+                      ? 'Ya, Hapus Permanen'
+                      : 'Ya, Konfirmasi & Kirim'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

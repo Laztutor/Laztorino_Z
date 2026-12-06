@@ -1608,6 +1608,330 @@ ${itemsXml}
     res.type('application/javascript; charset=utf-8').send(js);
   });
 
+  // ============================================
+  // BLOGGER API V3 (GOOGLE ADMIN ACCOUNT SYNC)
+  // ============================================
+  const extractBearerToken = (req: express.Request): string | null => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || typeof authHeader !== 'string') return null;
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    return match && match[1].trim() ? match[1].trim() : null;
+  };
+
+  const isValidBloggerId = (id: string): boolean => /^[0-9a-zA-Z_-]{1,64}$/.test(id);
+
+  const parseBloggerApiError = (
+    status: number,
+    payload: unknown
+  ): { statusCode: number; errorCode: string; message: string } => {
+    const errObj = (payload as { error?: { message?: string; status?: string; errors?: Array<{ reason?: string; message?: string }> } })?.error;
+    const rawMsg = errObj?.message || '';
+    const reasons = (errObj?.errors || []).map((e) => e.reason || '').join(' ');
+    const upper = `${rawMsg} ${reasons} ${errObj?.status || ''}`.toUpperCase();
+
+    if (upper.includes('SERVICE_DISABLED') || upper.includes('HAS NOT BEEN USED IN PROJECT') || upper.includes('ACCESSNOTCONFIGURED')) {
+      return {
+        statusCode: 403,
+        errorCode: 'BLOGGER_API_DISABLED',
+        message:
+          'Blogger API v3 belum diaktifkan di proyek Google Cloud Anda (gen-lang-client-0569236310). Aktifkan Blogger API di Google Cloud Console lalu coba sinkronkan kembali.',
+      };
+    }
+
+    if (status === 401 || upper.includes('UNAUTHENTICATED') || upper.includes('INVALID CREDENTIALS')) {
+      return {
+        statusCode: 401,
+        errorCode: 'UNAUTHENTICATED',
+        message: 'Sesi masuk Google Admin Blogger telah berakhir. Silakan masuk kembali dengan Google.',
+      };
+    }
+
+    if (
+      status === 403 &&
+      (upper.includes('INSUFFICIENT') || upper.includes('SCOPE') || upper.includes('PERMISSION'))
+    ) {
+      return {
+        statusCode: 403,
+        errorCode: 'INSUFFICIENT_SCOPE',
+        message:
+          'Akun Google Anda belum memberikan izin penuh untuk mengelola Blogger, atau akun tersebut bukan Admin dari blog tujuan. Silakan masuk ulang dan pastikan izin akses Blogger disetujui.',
+      };
+    }
+
+    return {
+      statusCode: status >= 400 && status < 600 ? status : 500,
+      errorCode: errObj?.status || 'BLOGGER_API_ERROR',
+      message: rawMsg || `Gagal menghubungi Blogger API (HTTP ${status}).`,
+    };
+  };
+
+  app.get('/api/blogger/blogs', async (req, res) => {
+    const token = extractBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Token akses Google Blogger diperlukan.', errorCode: 'UNAUTHENTICATED' });
+      return;
+    }
+    try {
+      const apiRes = await fetch('https://www.googleapis.com/blogger/v3/users/self/blogs', {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(10000),
+      });
+      const data = (await apiRes.json().catch(() => ({}))) as {
+        items?: Array<{
+          id?: string;
+          name?: string;
+          url?: string;
+          status?: string;
+          posts?: { totalItems?: number };
+        }>;
+      };
+      if (!apiRes.ok) {
+        const parsed = parseBloggerApiError(apiRes.status, data);
+        res.status(parsed.statusCode).json({ error: parsed.message, errorCode: parsed.errorCode });
+        return;
+      }
+      const blogs = (data.items || []).map((b) => ({
+        id: String(b.id || ''),
+        name: String(b.name || 'Blog Tanpa Nama'),
+        url: String(b.url || ''),
+        status: String(b.status || 'LIVE'),
+        totalPosts: Number(b.posts?.totalItems || 0),
+      }));
+      res.json({ blogs });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal mengambil daftar blog dari akun Google.',
+      });
+    }
+  });
+
+  app.get('/api/blogger/blogs/:blogId/posts', async (req, res) => {
+    const token = extractBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Token akses Google Blogger diperlukan.', errorCode: 'UNAUTHENTICATED' });
+      return;
+    }
+    const { blogId } = req.params;
+    if (!isValidBloggerId(blogId)) {
+      res.status(400).json({ error: 'ID Blog Blogger tidak valid.' });
+      return;
+    }
+    try {
+      const apiRes = await fetch(
+        `https://www.googleapis.com/blogger/v3/blogs/${encodeURIComponent(blogId)}/posts?fetchImages=true&maxResults=25&status=live&status=draft`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(12000),
+        }
+      );
+      const data = (await apiRes.json().catch(() => ({}))) as {
+        items?: Array<{
+          id?: string;
+          title?: string;
+          content?: string;
+          published?: string;
+          updated?: string;
+          url?: string;
+          status?: string;
+          labels?: string[];
+          author?: { displayName?: string };
+          images?: Array<{ url?: string }>;
+        }>;
+      };
+      if (!apiRes.ok) {
+        const parsed = parseBloggerApiError(apiRes.status, data);
+        res.status(parsed.statusCode).json({ error: parsed.message, errorCode: parsed.errorCode });
+        return;
+      }
+
+      const rawItems = data.items || [];
+      const posts = rawItems.map((p) => {
+        const plain = stripHtml(p.content || '');
+        const cleanTitle = (p.title || '').trim();
+        const paragraphs = extractParagraphsFromHtml(p.content || '');
+        const thumb = p.images?.[0]?.url || extractFirstImageFromHtml(p.content || '');
+        const category = p.labels?.[0]?.trim() || 'Nasional';
+        const excerpt = plain.length > 155 ? `${plain.slice(0, 152).trim()}...` : plain || cleanTitle || 'Postingan Blogger';
+
+        return {
+          id: String(p.id || ''),
+          title: cleanTitle,
+          url: String(p.url || ''),
+          status: String(p.status || 'LIVE'),
+          published: String(p.published || p.updated || new Date().toISOString()),
+          labels: Array.isArray(p.labels) ? p.labels : [],
+          authorName: p.author?.displayName || 'Admin Blogger',
+          article: cleanTitle
+            ? {
+                id: `blogger-api-${p.id}`,
+                slug: slugify(cleanTitle),
+                title: cleanTitle,
+                excerpt,
+                content: paragraphs,
+                category,
+                author: p.author?.displayName || 'Admin Blogger',
+                publishedAt: p.published || p.updated || new Date().toISOString(),
+                readTimeMinutes: estimateReadTime(paragraphs.join(' ')),
+                imageUrl: thumb,
+                externalUrl: p.url || undefined,
+                sourceName: 'Blogger Admin API',
+                seoTitle: `${cleanTitle} | News_ARt`,
+                seoDescription: excerpt,
+                keywords: p.labels && p.labels.length > 0 ? p.labels.slice(0, 5) : [category, 'Blogger'],
+              }
+            : null,
+        };
+      });
+
+      res.json({ posts });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal membaca daftar postingan Blogger.',
+      });
+    }
+  });
+
+  app.post('/api/blogger/blogs/:blogId/posts', async (req, res) => {
+    const token = extractBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Token akses Google Blogger diperlukan.', errorCode: 'UNAUTHENTICATED' });
+      return;
+    }
+    const { blogId } = req.params;
+    if (!isValidBloggerId(blogId)) {
+      res.status(400).json({ error: 'ID Blog Blogger tidak valid.' });
+      return;
+    }
+
+    const body = req.body as {
+      title?: unknown;
+      contentHtml?: unknown;
+      labels?: unknown;
+      isDraft?: unknown;
+    };
+
+    const title = typeof body?.title === 'string' ? body.title.trim() : '';
+    const contentHtml = typeof body?.contentHtml === 'string' ? body.contentHtml.trim() : '';
+    const labels = Array.isArray(body?.labels)
+      ? body.labels.map((l) => String(l).trim()).filter(Boolean).slice(0, 10)
+      : [];
+    const isDraft = Boolean(body?.isDraft);
+
+    if (!title || !contentHtml) {
+      res.status(400).json({ error: 'Judul dan isi artikel HTML wajib tersedia untuk diterbitkan ke Blogspot.' });
+      return;
+    }
+
+    try {
+      const endpoint = `https://www.googleapis.com/blogger/v3/blogs/${encodeURIComponent(blogId)}/posts${isDraft ? '?isDraft=true' : ''}`;
+      const apiRes = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          kind: 'blogger#post',
+          title,
+          content: contentHtml,
+          labels,
+        }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const data = (await apiRes.json().catch(() => ({}))) as {
+        id?: string;
+        title?: string;
+        url?: string;
+        status?: string;
+      };
+      if (!apiRes.ok) {
+        const parsed = parseBloggerApiError(apiRes.status, data);
+        res.status(parsed.statusCode).json({ error: parsed.message, errorCode: parsed.errorCode });
+        return;
+      }
+      res.json({
+        post: {
+          id: data.id,
+          title: data.title,
+          url: data.url,
+          status: data.status || (isDraft ? 'DRAFT' : 'LIVE'),
+        },
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal menerbitkan artikel ke Blogger.',
+      });
+    }
+  });
+
+  app.post('/api/blogger/blogs/:blogId/posts/:postId/publish', async (req, res) => {
+    const token = extractBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Token akses Google Blogger diperlukan.', errorCode: 'UNAUTHENTICATED' });
+      return;
+    }
+    const { blogId, postId } = req.params;
+    if (!isValidBloggerId(blogId) || !isValidBloggerId(postId)) {
+      res.status(400).json({ error: 'ID Blog atau Postingan tidak valid.' });
+      return;
+    }
+    try {
+      const apiRes = await fetch(
+        `https://www.googleapis.com/blogger/v3/blogs/${encodeURIComponent(blogId)}/posts/${encodeURIComponent(postId)}/publish`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(12000),
+        }
+      );
+      const data = await apiRes.json().catch(() => ({}));
+      if (!apiRes.ok) {
+        const parsed = parseBloggerApiError(apiRes.status, data);
+        res.status(parsed.statusCode).json({ error: parsed.message, errorCode: parsed.errorCode });
+        return;
+      }
+      res.json({ post: data });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal menerbitkan draf postingan Blogger.',
+      });
+    }
+  });
+
+  app.delete('/api/blogger/blogs/:blogId/posts/:postId', async (req, res) => {
+    const token = extractBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Token akses Google Blogger diperlukan.', errorCode: 'UNAUTHENTICATED' });
+      return;
+    }
+    const { blogId, postId } = req.params;
+    if (!isValidBloggerId(blogId) || !isValidBloggerId(postId)) {
+      res.status(400).json({ error: 'ID Blog atau Postingan tidak valid.' });
+      return;
+    }
+    try {
+      const apiRes = await fetch(
+        `https://www.googleapis.com/blogger/v3/blogs/${encodeURIComponent(blogId)}/posts/${encodeURIComponent(postId)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(12000),
+        }
+      );
+      if (!apiRes.ok) {
+        const data = await apiRes.json().catch(() => ({}));
+        const parsed = parseBloggerApiError(apiRes.status, data);
+        res.status(parsed.statusCode).json({ error: parsed.message, errorCode: parsed.errorCode });
+        return;
+      }
+      res.json({ ok: true, deletedId: postId });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal menghapus postingan Blogger.',
+      });
+    }
+  });
+
   app.get('/robots.txt', (req, res) => {
     const baseUrl = resolveRequestBaseUrl(req);
     res.type('text/plain').send(`User-agent: *\nAllow: /\nSitemap: ${baseUrl}/sitemap.xml\n`);
